@@ -17,7 +17,7 @@ from ml_engine.utils.vector_math import VectorMathEngine
 import pandas as pd
 
 from database import SessionLocal, get_db
-from routers import auth, telemetry, settings, spotify, ml
+from routers import auth, telemetry, settings, spotify, ml, analytics
 from google import genai
 from google.genai import types
 from pydantic import BaseModel
@@ -53,6 +53,7 @@ app.include_router(telemetry.router, prefix="/api/telemetry", tags=["Telemetry"]
 app.include_router(settings.router, prefix="/api/settings", tags=["Settings"])
 app.include_router(spotify.router, prefix="/api/spotify", tags=["Spotify"])
 app.include_router(ml.router, prefix="/api/ml", tags=["ML"])
+app.include_router(analytics.router, prefix="/api/analytics", tags=["Analytics"])
 
 # Allow CORS for GitHub Pages / Next.js frontend
 app.add_middleware(
@@ -68,23 +69,34 @@ async def get_gemini_status():
     global is_gemini_failing
     return {"is_failing": is_gemini_failing}
 
+@app.get("/google416fb1ef855d328e.html")
+async def google_verification():
+    from fastapi.responses import HTMLResponse
+    return HTMLResponse(content="google-site-verification: google416fb1ef855d328e.html")
+
 @app.get("/ml_jobs/pending")
 async def get_pending_ml_jobs(limit: int = 3):
     with SessionLocal() as db:
-        # Group by track and artist so local worker doesn't analyze same track 100 times
-        from sqlalchemy import func
-        pending = db.query(ListeningHistory.track_name, ListeningHistory.artist_name, func.max(ListeningHistory.id).label('doc_id'))\
+        # Fetch slightly more to account for duplicates, but avoid expensive GROUP BY
+        # TiDB will use the audio_ml_analyzed index and return results instantly
+        raw_pending = db.query(ListeningHistory.id, ListeningHistory.track_name, ListeningHistory.artist_name)\
                     .filter(ListeningHistory.audio_ml_analyzed == 0)\
-                    .group_by(ListeningHistory.track_name, ListeningHistory.artist_name)\
-                    .limit(limit).all()
+                    .order_by(ListeningHistory.id.desc())\
+                    .limit(limit * 10).all()
         
+        seen = set()
         jobs = []
-        for p in pending:
-            jobs.append({
-                "doc_id": p.doc_id,
-                "track_name": p.track_name,
-                "artist_name": p.artist_name
-            })
+        for p in raw_pending:
+            key = (p.track_name, p.artist_name)
+            if key not in seen:
+                seen.add(key)
+                jobs.append({
+                    "doc_id": p.id,
+                    "track_name": p.track_name,
+                    "artist_name": p.artist_name
+                })
+                if len(jobs) >= limit:
+                    break
         return {"data": jobs}
 
 class MLJobResult(BaseModel):
